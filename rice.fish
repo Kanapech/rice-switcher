@@ -401,6 +401,8 @@ end
 # ─────────────────────────────────────────────────────────────────────────────
 function cmd_session
     set -l target $argv[1]
+    set -l noprompt
+    test "$argv[2]" = "--no-prompt"; and set noprompt
     if not contains -- $target hyprland umbriel
         echo "Usage: rice session <hyprland|umbriel>"
         return 1
@@ -453,4 +455,21 @@ function cmd_session
             loginctl terminate-session $XDG_SESSION_ID
         end
     end
+
+    if test -n "$noprompt"
+        echo "==> Session set: $target (any 'Rice' login — autologin or greeter — lands in it)"
+    else
+        echo "==> Session set: $target (any 'Rice' login — autologin or greeter — lands in it)"
+        read -l -P "Log out now? [y/N] " confirm
+        if test "$confirm" = y
+            if test -n "$HYPRLAND_INSTANCE_SIGNATURE"
+                hyprctl dispatch 'hl.dsp.exit()'
+            else if test -n "$UMBRIEL_SOCKET"
+                noctalia msg session logout
+            else
+                loginctl terminate-session $XDG_SESSION_ID
+            end
+        end
+    end
 end
+
