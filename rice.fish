@@ -359,6 +359,35 @@ end
 
 # ─────────────────────────────────────────────────────────────────────────────
 
+function _doctor_session
+    set -l problems 0
+    echo "--> Session layer"
+    for b in hyprland umbriel start-hyprland start-umbriel
+        if not command -q $b
+            echo "  [warn] $b not found"
+            set problems (math $problems + 1)
+        end
+    end
+    set -l knob (cat /etc/rice/compositor 2>/dev/null)
+    if not contains -- $knob hyprland umbriel
+        echo "  [warn] /etc/rice/compositor = '$knob' (expected hyprland|umbriel)"
+        set problems (math $problems + 1)
+    end
+    if not test -f /usr/local/share/wayland-sessions/rice.desktop
+        echo "  [warn] /usr/local/share/wayland-sessions/rice.desktop missing"
+        set problems (math $problems + 1)
+    end
+    if command -q lspci; and lspci | grep -qi nvidia
+        set -l ms (cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null)
+        if test "$ms" != Y
+            echo "  [warn] NVIDIA present but nvidia_drm.modeset='$ms' (not Y) — compositor may fail"
+            set problems (math $problems + 1)
+        end
+    end
+    test $problems -eq 0; and echo "  [ok]"
+    return $problems
+end
+
 function cmd_doctor
     set -l targets $argv
 
@@ -389,6 +418,9 @@ function cmd_doctor
             set total_errors (math $total_errors + 1)
         end
     end
+
+    _doctor_session
+    set total_errors (math $total_errors + $status)
 
     if test $total_errors -eq 0
         echo "All rices valid."
