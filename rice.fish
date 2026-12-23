@@ -36,13 +36,13 @@ function rice
 
     # ── Dispatch ───────────────────────────────────────────────────────────
     switch $argv[1]
-        case switch; cmd_switch $argv[2]
+        case switch; cmd_switch $argv[2..]
         case list ls; cmd_list
         case status; cmd_status
-        case session; cmd_session $argv[2]
+        case session; cmd_session $argv[2..]
         case doctor; cmd_doctor $argv[2..]
         case ''
-            echo "Usage: rice [switch <name> | session <hyprland|umbriel> | list | status | doctor [name...]]"
+            echo "Usage: rice [switch <name> [--yes] | session <hyprland|umbriel> [--yes] [--no-prompt] | list | status | doctor [name...]]"
         case '*'
             echo "Unknown command: $argv[1]"; return 1
     end
@@ -82,6 +82,101 @@ end
 
 function _get_inherit
     _dasel (_manifest $argv[1]) 'inherit.base'
+end
+
+# Packages declared by a rice (manifest `packages = [...]`, top-level)
+function _get_packages
+    set -l name $argv[1]
+    set -l manifest (_manifest $name)
+    test -f "$manifest"; or return 0
+    dasel query -i toml -o json 'packages' < "$manifest" 2>/dev/null \
+        | jq -r 'if type == "array" then .[] else empty end' 2>/dev/null
+    set -l inherit (_get_inherit $name)
+    test -n "$inherit"; and _get_packages $inherit
+end
+
+# Compositor package name for a session target
+function _compositor_pkg
+    switch $argv[1]
+        case hyprland; echo hyprland
+        case umbriel;  echo umbriel
+    end
+end
+
+# Which of the given packages are not installed (pacman provides-aware)
+function _missing_pkgs
+    set -l missing
+    for p in $argv
+        if command -q pacman
+            if not pacman -T $p >/dev/null 2>&1
+                set -a missing $p
+            end
+        else if not command -q $p
+            set -a missing $p
+        end
+    end
+    for p in $missing
+        echo $p
+    end
+end
+
+function _missing_packages
+    _missing_pkgs (_get_packages $argv[1])
+end
+
+function _install_packages
+    test (count $argv) -gt 0; or return 0
+    if command -q paru
+        paru -S --needed $argv
+    else if command -q yay
+        yay -S --needed $argv
+    else if command -q pacman
+        sudo pacman -S --needed $argv
+    else
+        echo "  [error] no package manager found (pacman/paru/yay)"
+        return 1
+    end
+end
+
+# Ensure a list of packages is installed: prompt (TTY) or auto-install (--yes).
+# Returns 0 when everything is present, 1 when missing/declined/failed.
+function _ensure_pkgs
+    set -l label $argv[1]
+    set -l assume_yes $argv[2]
+    set -l no_prompt $argv[3]
+    set -l wanted $argv[4..]
+    set -l missing (_missing_pkgs $wanted)
+    test (count $missing) -eq 0; and return 0
+
+    echo "  [missing] packages for '$label': $missing"
+    set -l install 0
+    if test "$assume_yes" = 1
+        set install 1
+    else if test "$no_prompt" = 0; and isatty stdin
+        read -l -P "  Install missing packages now? [y/N] " ans
+        switch $ans
+            case y Y yes YES Yes
+                set install 1
+        end
+    end
+
+    if test $install -eq 0
+        echo "  install with: sudo pacman -S --needed $missing"
+        return 1
+    end
+
+    if not _install_packages $missing
+        echo "  [error] package installation failed"
+        return 1
+    end
+
+    set missing (_missing_pkgs $wanted)
+    if test (count $missing) -gt 0
+        echo "  [error] still missing after install: $missing"
+        return 1
+    end
+    echo "  [ok] packages installed"
+    return 0
 end
 
 # Paths in old manifest absent from new manifest (and its base) → ghost paths
@@ -226,7 +321,19 @@ end
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 function cmd_switch
-    set -l target $argv[1]
+    set -l target
+    set -l assume_yes 0
+    set -l no_prompt 0
+    for arg in $argv
+        switch $arg
+            case --yes -y
+                set assume_yes 1
+            case --no-prompt
+                set no_prompt 1
+            case '*'
+                test -z "$target"; and set target $arg
+        end
+    end
 
     if not _rice_exists $target
         echo "Rice '$target' not found in $RICE_BASE"; return 1
@@ -243,6 +350,12 @@ function cmd_switch
         return 1
     end
     echo "  [ok]"
+
+    # ── Gate: packages — ask/install before tearing down the current rice ────
+    if not _ensure_pkgs $target $assume_yes $no_prompt (_get_packages $target)
+        echo "  [abort] missing packages for '$target' — nothing was changed"
+        return 1
+    end
 
     echo "==> Switching: $current → $target"
 
@@ -362,22 +475,48 @@ end
 function _doctor_session
     set -l problems 0
     echo "--> Session layer"
-    for b in hyprland umbriel start-hyprland start-umbriel
-        if not command -q $b
-            echo "  [warn] $b not found"
-            set problems (math $problems + 1)
-        end
-    end
     set -l knob (cat /etc/rice/compositor 2>/dev/null)
     if not contains -- $knob hyprland umbriel
         echo "  [warn] /etc/rice/compositor = '$knob' (expected hyprland|umbriel)"
         set problems (math $problems + 1)
     end
+
+    # Only the active compositor is required; the other one is optional.
+    set -l active hyprland
+    test "$knob" = umbriel; and set active umbriel
+    set -l active_bins
+    set -l other_bins
+    if test "$active" = umbriel
+        set active_bins umbriel start-umbriel
+        set other_bins hyprland start-hyprland
+    else
+        set active_bins hyprland start-hyprland
+        set other_bins umbriel start-umbriel
+    end
+    for b in $active_bins
+        if not command -q $b
+            echo "  [warn] $b not found (active compositor: $active)"
+            set problems (math $problems + 1)
+        end
+    end
+    for b in $other_bins
+        if not command -q $b
+            echo "  [info] $b not installed (inactive compositor — not required)"
+        end
+    end
     if not test -f /usr/local/share/wayland-sessions/rice.desktop
         echo "  [warn] /usr/local/share/wayland-sessions/rice.desktop missing"
         set problems (math $problems + 1)
     end
-    if command -q lspci; and lspci | grep -qi nvidia
+    set -l has_nvidia 0
+    for dev in /sys/bus/pci/devices/*/vendor
+        test -r "$dev"; or continue
+        if test (cat "$dev" 2>/dev/null) = 0x10de
+            set has_nvidia 1
+            break
+        end
+    end
+    if test $has_nvidia -eq 1
         set -l ms (cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null)
         if test "$ms" != Y
             echo "  [warn] NVIDIA present but nvidia_drm.modeset='$ms' (not Y) — compositor may fail"
@@ -432,11 +571,21 @@ end
 
 # ─────────────────────────────────────────────────────────────────────────────
 function cmd_session
-    set -l target $argv[1]
-    set -l noprompt
-    test "$argv[2]" = "--no-prompt"; and set noprompt
+    set -l target
+    set -l assume_yes 0
+    set -l no_prompt 0
+    for arg in $argv
+        switch $arg
+            case --yes -y
+                set assume_yes 1
+            case --no-prompt
+                set no_prompt 1
+            case '*'
+                test -z "$target"; and set target $arg
+        end
+    end
     if not contains -- $target hyprland umbriel
-        echo "Usage: rice session <hyprland|umbriel>"
+        echo "Usage: rice session <hyprland|umbriel> [--yes] [--no-prompt]"
         return 1
     end
 
@@ -444,10 +593,31 @@ function cmd_session
     set -l current (cat /etc/rice/compositor 2>/dev/null)
     test -z "$current"; and set current hyprland
 
-    # Sanity: autologin must point at the Rice dispatcher entry
-    set -l sddm_session (grep -h '^Session=' /etc/sddm.conf.d/autologin.conf 2>/dev/null | head -1 | cut -d= -f2)
-    if test "$sddm_session" != rice
-        echo " [warn] autologin Session='$sddm_session' (expected 'rice') — dispatcher not wired?"
+    # Sanity: autologin must point at the Rice dispatcher entry (SDDM or greetd)
+    set -l sddm_conf /etc/sddm.conf.d/autologin.conf
+    if test -f $sddm_conf
+        set -l sddm_session (grep -h '^Session=' $sddm_conf 2>/dev/null | head -1 | cut -d= -f2)
+        if test "$sddm_session" != rice
+            echo " [warn] SDDM autologin Session='$sddm_session' (expected 'rice') — dispatcher not wired?"
+        end
+    end
+    set -l greetd_conf /etc/greetd/config.toml
+    if test -f $greetd_conf; and grep -q '^[[:space:]]*\[initial_session\]' $greetd_conf 2>/dev/null
+        set -l greetd_cmd (awk '
+            /^[[:space:]]*\[/ {
+                in_initial = ($0 ~ /^[[:space:]]*\[initial_session\][[:space:]]*$/)
+                next
+            }
+            in_initial && /^[[:space:]]*command[[:space:]]*=/ {
+                sub(/^[^=]*=[[:space:]]*/, "")
+                gsub(/^"|"[[:space:]]*$/, "")
+                print
+                exit
+            }
+        ' $greetd_conf 2>/dev/null)
+        if not string match -q '*rice-session-launch*' -- "$greetd_cmd"
+            echo " [warn] greetd initial_session command='$greetd_cmd' (expected /usr/local/bin/rice-session-launch) — dispatcher not wired?"
+        end
     end
 
     if test "$current" = "$target"
@@ -456,6 +626,12 @@ function cmd_session
 
     # ── Gate: validate before touching anything ───────────────────────────
     echo "--> Validating: $target"
+    # Missing compositor package can be installed right here (before the knob
+    # is written); the structural checks below run again after installation.
+    if not _ensure_pkgs $target $assume_yes $no_prompt (_compositor_pkg $target)
+        echo " [abort] missing compositor package for '$target' — nothing was changed"
+        return 1
+    end
     if not test -f /usr/share/wayland-sessions/$target.desktop
         echo " [error] /usr/share/wayland-sessions/$target.desktop not found"; return 1
     end
@@ -465,6 +641,10 @@ function cmd_session
         end
         if not umbriel config validate
             echo " [error] Umbriel config invalid — aborting"; return 1
+        end
+    else if test $target = hyprland
+        if not command -q start-hyprland
+            echo " [error] start-hyprland not found — install Hyprland first"; return 1
         end
     end
     echo " [ok]"
@@ -477,23 +657,9 @@ function cmd_session
     echo " [ok]"
 
     echo "==> Session set: $target (any 'Rice' login — autologin or greeter — lands in it)"
-    read -l -P "Log out now? [y/N] " confirm
-    if test "$confirm" = y
-        if test -n "$HYPRLAND_INSTANCE_SIGNATURE"
-            hyprctl dispatch 'hl.dsp.exit()'
-        else if test -n "$UMBRIEL_SOCKET"
-            noctalia msg session logout
-        else
-            loginctl terminate-session $XDG_SESSION_ID
-        end
-    end
-
-    if test -n "$noprompt"
-        echo "==> Session set: $target (any 'Rice' login — autologin or greeter — lands in it)"
-    else
-        echo "==> Session set: $target (any 'Rice' login — autologin or greeter — lands in it)"
+    if test "$no_prompt" = 0
         read -l -P "Log out now? [y/N] " confirm
-        if test "$confirm" = y
+        if contains -- "$confirm" y Y yes YES Yes
             if test -n "$HYPRLAND_INSTANCE_SIGNATURE"
                 hyprctl dispatch 'hl.dsp.exit()'
             else if test -n "$UMBRIEL_SOCKET"
